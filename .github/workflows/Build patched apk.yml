@@ -1,0 +1,156 @@
+name: Build TLS 1.2 patched APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'input/**'
+      - 'src/**'
+      - 'scripts/**'
+      - 'r8-rules.pro'
+      - '.github/workflows/build-patched-apk.yml'
+
+permissions:
+  contents: read
+
+env:
+  BC_VERSION: '1.78.1'
+  R8_VERSION: '8.5.35'
+  APKTOOL_VERSION: '2.10.0'
+  PLATFORM: 'android-34'
+  BUILD_TOOLS: '34.0.0'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Locate input APK
+        run: |
+          shopt -s nullglob
+          apks=(input/*.apk)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::Put exactly one APK in input/ (found ${#apks[@]})"
+            exit 1
+          fi
+          echo "INPUT_APK=${apks[0]}" >> "$GITHUB_ENV"
+
+      - name: Set up tools
+        run: |
+          set -euo pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;$PLATFORM" "build-tools;$BUILD_TOOLS" >/dev/null || true
+          mkdir -p tools build
+          get() { curl --fail --location --retry 3 -o "$1" "$2"; }
+          MAVEN=https://repo1.maven.org/maven2/org/bouncycastle
+          for a in bcprov bctls bcutil; do
+            get "tools/$a.jar" "$MAVEN/$a-jdk15to18/$BC_VERSION/$a-jdk15to18-$BC_VERSION.jar"
+          done
+          get tools/r8.jar "https://dl.google.com/dl/android/maven2/com/android/tools/r8/$R8_VERSION/r8-$R8_VERSION.jar"
+          get tools/apktool.jar "https://github.com/iBotPeaches/Apktool/releases/download/v$APKTOOL_VERSION/apktool_$APKTOOL_VERSION.jar"
+          ANDROID_JAR="$ANDROID_HOME/platforms/$PLATFORM/android.jar"
+          LEGACY_JAR="$ANDROID_HOME/platforms/$PLATFORM/optional/org.apache.http.legacy.jar"
+          test -f "$ANDROID_JAR"
+          test -f "$LEGACY_JAR"
+          {
+            echo "ANDROID_JAR=$ANDROID_JAR"
+            echo "LEGACY_JAR=$LEGACY_JAR"
+            echo "BT=$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          } >> "$GITHUB_ENV"
+
+      - name: Check / repair input APK
+        run: python3 scripts/repair_apk.py "$INPUT_APK" build/base.apk
+
+      - name: Generate BKS-V1 root store
+        run: python3 scripts/generate_bks.py --bcprov tools/bcprov.jar --out build/custom_cacerts.bks
+
+      - name: TLS smoke test (JVM)
+        run: |
+          set -euo pipefail
+          CP="tools/bcprov.jar:tools/bctls.jar:tools/bcutil.jar"
+          P=src/com/patch/tls12
+          mkdir -p build/smoke
+          javac -encoding UTF-8 -cp "$CP" -d build/smoke \
+            $P/BksTrustManager.java $P/HostnameCheck.java $P/Tls12Socket.java \
+            $P/Tls12Session.java $P/Tls12SocketFactory.java $P/Urls.java src/tools/SmokeTest.java
+          java -cp "$CP:build/smoke" SmokeTest build/custom_cacerts.bks
+
+      - name: Compile patch and convert to DEX
+        run: |
+          set -euo pipefail
+          mkdir -p build/classes build/dex
+          javac -encoding UTF-8 -source 8 -target 8 \
+            -bootclasspath "$ANDROID_JAR" \
+            -classpath "$LEGACY_JAR:tools/bcprov.jar:tools/bctls.jar:tools/bcutil.jar" \
+            -d build/classes src/com/patch/tls12/*.java
+          jar cf build/patch.jar -C build/classes .
+          java -cp tools/r8.jar com.android.tools.r8.R8 --release --pg-compat --min-api 3 \
+            --lib "$ANDROID_JAR" --lib "$LEGACY_JAR" \
+            --pg-conf r8-rules.pro --output build/dex \
+            build/patch.jar tools/bcprov.jar tools/bctls.jar tools/bcutil.jar
+          test -f build/dex/classes.dex
+          test ! -f build/dex/classes2.dex
+
+      - name: DEX to smali
+        run: |
+          set -euo pipefail
+          mkdir -p build/stubzip
+          cp build/dex/classes.dex build/stubzip/
+          unzip -o -q build/base.apk AndroidManifest.xml -d build/stubzip
+          (cd build/stubzip && zip -q ../stub.apk classes.dex AndroidManifest.xml)
+          java -jar tools/apktool.jar d -r -f build/stub.apk -o build/stub
+          test -f build/stub/smali/com/patch/tls12/Tls12Installer.smali
+          if find build/stub/smali -name '*.smali' ! -path 'build/stub/smali/com/patch/tls12/*' | grep .; then
+            echo "::error::unexpected classes outside com/patch/tls12"
+            exit 1
+          fi
+
+      - name: Patch and rebuild APK
+        run: |
+          set -euo pipefail
+          java -jar tools/apktool.jar d -r -f build/base.apk -o build/app
+          python3 scripts/patch_smali.py build/app
+          mkdir -p build/app/smali/com/patch build/app/assets
+          cp -r build/stub/smali/com/patch/tls12 build/app/smali/com/patch/
+          cp build/custom_cacerts.bks build/app/assets/
+          java -jar tools/apktool.jar b build/app -o build/unsigned.apk
+
+      - name: Align and sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > build/sign.jks
+          else
+            echo "::warning::No KEYSTORE_BASE64 secret; using a one-time key (uninstall before each update)"
+            export KEYSTORE_PASSWORD=android KEY_ALIAS=patch
+            keytool -genkeypair -keystore build/sign.jks -storepass "$KEYSTORE_PASSWORD" \
+              -keypass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=TLS12 Patch"
+          fi
+          mkdir -p out
+          "$BT/zipalign" -f 4 build/unsigned.apk build/aligned.apk
+          "$BT/apksigner" sign --ks build/sign.jks --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD \
+            --min-sdk-version 3 --v1-signing-enabled true --v2-signing-enabled true \
+            --out out/translate-tls12.apk build/aligned.apk
+          "$BT/apksigner" verify --verbose --min-sdk-version 3 out/translate-tls12.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: translate-tls12-apk
+          path: out/translate-tls12.apk
+          if-no-files-found: error
