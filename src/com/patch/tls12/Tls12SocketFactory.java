@@ -43,8 +43,9 @@ public final class Tls12SocketFactory extends SSLSocketFactory {
         return suiteNames();
     }
 
-    @Override
-    public Socket createSocket() {
+    // 引数なしの createSocket() はあえて実装しない。HttpsURLConnection は未接続ソケットが
+    // 作れないと分かると、TCP 接続後にホスト名付きの createSocket(s, host, port, true) を呼ぶ。
+    Tls12Socket newUnconnected() {
         return new Tls12Socket(new Socket(), null, -1, true, trust);
     }
 

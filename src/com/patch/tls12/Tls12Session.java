@@ -33,6 +33,7 @@ final class Tls12Session implements SSLSession {
         return chain.clone();
     }
 
+    @SuppressWarnings("removal") // SSLSession の必須メソッドなので実装は残す
     public javax.security.cert.X509Certificate[] getPeerCertificateChain() throws SSLPeerUnverifiedException {
         Certificate[] certs = getPeerCertificates();
         javax.security.cert.X509Certificate[] out = new javax.security.cert.X509Certificate[certs.length];

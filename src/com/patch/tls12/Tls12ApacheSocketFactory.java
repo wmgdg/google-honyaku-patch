@@ -32,7 +32,7 @@ public final class Tls12ApacheSocketFactory implements LayeredSocketFactory {
     }
 
     public Socket createSocket() throws IOException {
-        return factory().createSocket();
+        return factory().newUnconnected();
     }
 
     public Socket connectSocket(Socket sock, String host, int port, InetAddress localAddress,
